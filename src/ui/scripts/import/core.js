@@ -158,23 +158,28 @@ export function getPreviewImportCode() {
       }
 
       lines.forEach((line, index) => {
-        const trimmedLine = line.trim();
-        if (!trimmedLine) return;
+        const structuredEntry = line !== null && typeof line === 'object';
+        const trimmedLine = structuredEntry ? '' : line.trim();
+        if (!structuredEntry && !trimmedLine) return;
 
         const item = document.createElement('div');
         item.className = 'import-preview-item';
 
         try {
-          if (trimmedLine.startsWith('otpauth://totp/') || trimmedLine.startsWith('otpauth://hotp/')) {
+          let { serviceName, account, secret, type, digits, period, algorithm, counter } = structuredEntry ? line : {};
+          if (!structuredEntry) {
+            if (!trimmedLine.startsWith('otpauth://totp/') && !trimmedLine.startsWith('otpauth://hotp/')) {
+              throw Object.assign(new Error(t('transferInvalidOTPAuth')), { i18nKey: 'transferInvalidOTPAuth' });
+            }
             const fixedLine = trimmedLine.replace(/&amp%3B/g, '&');
             const url = new URL(fixedLine);
-            const type = url.protocol === 'otpauth:' ? url.hostname : 'totp';
-            const secret = url.searchParams.get('secret');
+            type = url.protocol === 'otpauth:' ? url.hostname : 'totp';
+            secret = url.searchParams.get('secret');
             const issuer = url.searchParams.get('issuer') || '';
-            const digits = parseInt(url.searchParams.get('digits')) || 6;
-            const algorithm = (url.searchParams.get('algorithm') || 'SHA1').toUpperCase();
-            const period = parseInt(url.searchParams.get('period')) || 30;
-            const counter = parseInt(url.searchParams.get('counter')) || 0;
+            digits = parseInt(url.searchParams.get('digits')) || 6;
+            algorithm = (url.searchParams.get('algorithm') || 'SHA1').toUpperCase();
+            period = parseInt(url.searchParams.get('period')) || 30;
+            counter = parseInt(url.searchParams.get('counter')) || 0;
 
             // 检查 Ente Auth 格式的已删除标记
             const codeDisplayParam = url.searchParams.get('codeDisplay');
@@ -199,8 +204,8 @@ export function getPreviewImportCode() {
             }
 
             const pathParts = decodeURIComponent(url.pathname.substring(1)).split(':');
-            let serviceName = issuer;
-            let account = '';
+            serviceName = issuer;
+            account = '';
 
             if (pathParts.length >= 2) {
               serviceName = pathParts[0] || issuer;
@@ -213,45 +218,43 @@ export function getPreviewImportCode() {
                 serviceName = pathParts[0];
               }
             }
+          }
 
-            // Match the server's required-name validation before enabling import.
-            serviceName = serviceName.trim();
+          // Match the server's required-name validation before enabling import.
+          serviceName = serviceName.trim();
 
-            // 清理密钥中的空格和分隔符
-            const cleanedSecret = secret ? secret.replace(/[\\s\\-+]/g, '') : secret;
+          // 清理密钥中的空格和分隔符
+          const cleanedSecret = secret ? secret.replace(/[\\s\\-+]/g, '') : secret;
 
-            if (cleanedSecret && serviceName) {
-              if (validateBase32(cleanedSecret)) {
-                item.className += ' valid';
+          if (cleanedSecret && serviceName) {
+            if (validateBase32(cleanedSecret)) {
+              item.className += ' valid';
 
-                const displayInfo = () => formatImportPreviewName(serviceName, type, digits, period, algorithm);
+              const displayInfo = () => formatImportPreviewName(serviceName, type, digits, period, algorithm);
 
-                setImportPreviewRenderer(item, () =>
-                  '<div class="service-name">' + dialogIcon('check') + ' ' + escapeHTML(displayInfo()) + '</div>' +
-                  '<div class="account-name">' + escapeHTML(account || t('transferNoAccount')) + '</div>');
+              setImportPreviewRenderer(item, () =>
+                '<div class="service-name">' + dialogIcon('check') + ' ' + escapeHTML(displayInfo()) + '</div>' +
+                '<div class="account-name">' + escapeHTML(account || t('transferNoAccount')) + '</div>');
 
-                importPreviewData.push({
-                  serviceName: serviceName,
-                  account: account,
-                  secret: cleanedSecret.toUpperCase(),
-                  type: type,
-                  digits: digits,
-                  period: period,
-                  algorithm: algorithm,
-                  counter: counter,
-                  valid: true,
-                  line: index + 1
-                });
+              importPreviewData.push({
+                serviceName: serviceName,
+                account: account,
+                secret: cleanedSecret.toUpperCase(),
+                type: type,
+                digits: digits,
+                period: period,
+                algorithm: algorithm,
+                counter: counter,
+                valid: true,
+                line: index + 1
+              });
 
-                validCount++;
-              } else {
-                throw Object.assign(new Error(t('transferInvalidBase32')), { i18nKey: 'transferInvalidBase32' });
-              }
+              validCount++;
             } else {
-              throw Object.assign(new Error(t('transferMissingFields')), { i18nKey: 'transferMissingFields' });
+              throw Object.assign(new Error(t('transferInvalidBase32')), { i18nKey: 'transferInvalidBase32' });
             }
           } else {
-            throw Object.assign(new Error(t('transferInvalidOTPAuth')), { i18nKey: 'transferInvalidOTPAuth' });
+            throw Object.assign(new Error(t('transferMissingFields')), { i18nKey: 'transferMissingFields' });
           }
         } catch (error) {
           item.className += ' invalid';
@@ -400,9 +403,11 @@ export function getExecuteImportCode() {
       const priorSuccessCountAtStart = pendingImportPriorSuccessCount;
       const priorFailCountAtStart = pendingImportPriorFailCount;
       const priorFailuresAtStart = pendingImportPriorFailures.slice();
+      const priorQueuedCountAtStart = pendingImportPriorQueuedCount;
 
       let successCount = 0;
       let failCount = 0;
+      let queuedCount = 0;
       let thisRunFailures = [];
 
       try {
@@ -420,6 +425,7 @@ export function getExecuteImportCode() {
         });
         successCount = importResult.successCount;
         failCount = importResult.failCount;
+        queuedCount = importResult.queuedCount;
 
         importResult.results.forEach(function(itemResult) {
           const resultIndex = typeof itemResult.index === 'number' ? itemResult.index : 0;
@@ -456,6 +462,7 @@ export function getExecuteImportCode() {
           pendingImportPriorSuccessCount = priorSuccessCountAtStart + partialSuccessCount;
           pendingImportPriorFailCount = priorFailCountAtStart + partialFailCount;
           pendingImportPriorFailures = priorFailuresAtStart.concat(newFailures);
+          pendingImportPriorQueuedCount = priorQueuedCountAtStart + (typeof error?.partialQueuedCount === 'number' ? error.partialQueuedCount : 0);
           // 跨轮累计的"已处理"计数：下一轮读它重建进度面板
           pendingImportPriorProcessedItems = priorProcessedItems + processedValidItems;
 
@@ -507,23 +514,33 @@ export function getExecuteImportCode() {
         chunkCount: totalChunks
       });
 
-      if (aggregateFail === 0) {
+      if (priorQueuedCountAtStart + queuedCount > 0) {
+        // 未联网的部分（含之前各轮）只在本机排队，不能报成已导入；同步进度见「未同步更改」
+        showCenterToast('📥', t('coreQueued'));
+      } else if (aggregateFail === 0) {
         showCenterToast('✅', t('transferImported', { count: aggregateSuccess }));
       } else {
         showCenterToast('⚠️', t('transferImportSummary', { success: aggregateSuccess, failed: aggregateFail }));
-        // 把累计失败明细打印出来，方便用户在 devtools 里核对（UI 层没有专门的汇总模态框）
-        aggregateFailures.forEach(function(f) {
-          console.error('❌ 第' + f.line + ' 行导入失败（累计）', f.name, f.error);
-        });
       }
+      aggregateFailures.forEach(function(f) {
+        console.error('❌ 第' + f.line + ' 行导入失败（累计）', f.name, f.error);
+      });
 
       await loadSecrets();
       hideImportModal();
+
+      // 逐条列出失败原因（重复、参数不受支持等），不必打开控制台查看
+      if (aggregateFailures.length > 0) {
+        showImportResultModal(aggregateSuccess, aggregateFail, aggregateFailures.map(function(f) {
+          return { name: f.name, error: f.error };
+        }));
+      }
     }
 
     async function importSecretsInChunks(items, onProgress) {
       let successCount = 0;
       let failCount = 0;
+      let queuedCount = 0;
       const results = [];
       let processedItems = 0;
       const chunks = splitBatchImportItems(items, BULK_IMPORT_CHUNK_SIZE);
@@ -564,6 +581,14 @@ export function getExecuteImportCode() {
 
           if (response.ok) {
             const result = await response.json();
+
+            // 离线时 Service Worker 只把这一片放进本机队列（202），联网后才真正导入
+            if (result && result.queued && result.offline) {
+              queuedCount += chunk.length;
+              processedItems += chunk.length;
+              continue;
+            }
+
             const chunkSuccessCount = typeof result.successCount === 'number' ? result.successCount : chunk.length;
             const chunkFailCount = typeof result.failCount === 'number' ? result.failCount : 0;
 
@@ -612,6 +637,7 @@ export function getExecuteImportCode() {
             {
               partialSuccessCount: successCount,
               partialFailCount: failCount,
+              partialQueuedCount: queuedCount,
               processedItems: processedItems,
               results: results.slice(),
               chunkIndex: currentChunkNumber,
@@ -622,7 +648,7 @@ export function getExecuteImportCode() {
         }
       }
 
-      return { successCount, failCount, results };
+      return { successCount, failCount, queuedCount, results };
     }
 `;
 }

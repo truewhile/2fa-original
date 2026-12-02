@@ -109,10 +109,7 @@ export function getQRCodeCode() {
       setTranslatedText(document.getElementById('qrSubtitle'), secret.account ? 'transferQRAccount' : 'transferQRImportHint', { account: secret.account });
 
       generateQRCodeForModal(currentOTPAuthURL);
-      const modal = document.getElementById('qrModal');
-      modal.style.display = 'flex';
-      setTimeout(() => modal.classList.add('show'), 10);
-      disableBodyScroll();
+      showModal('qrModal');
     }
 
     // 为模态框生成二维码
@@ -191,9 +188,7 @@ export function getQRCodeCode() {
       if (typeof ensureJsQR === 'function') {
         ensureJsQR().catch(() => {/* 失败时下游 typeof jsQR 检查会兜底提示 */});
       }
-      const modal = document.getElementById('qrScanModal');
-      modal.style.display = 'flex';
-      setTimeout(() => modal.classList.add('show'), 10);
+      showModal('qrScanModal');
       initScanModalDragPaste();
 
       // 重置连续扫描状态
@@ -208,17 +203,14 @@ export function getQRCodeCode() {
       }
 
       startQRScanner();
-      disableBodyScroll();
     }
 
     // 隐藏二维码扫描器
     function hideQRScanner() {
       const modal = document.getElementById('qrScanModal');
-      if (!modal || !modal.classList.contains('show')) return;
-      modal.classList.remove('show');
-      setTimeout(() => modal.style.display = 'none', 300);
+      if (!modal || modal.inert || modal.style.display !== 'flex') return;
       stopQRScanner();
-      enableBodyScroll();
+      hideModal('qrScanModal');
 
       // 重置连续扫描状态
       continuousScanMode = false;
@@ -593,11 +585,8 @@ export function getQRCodeCode() {
         const secret = params.get('secret');
 
         // 解析类型和高级参数
-        const urlType = url.protocol.replace(':', '').split('//')[1]; // 提取协议后的类型
-        let type = 'TOTP';
-        if (urlType === 'hotp') {
-          type = 'HOTP';
-        }
+        // 类型取自 otpauth:// 之后的部分（上面已校验前缀），url.protocol 只有 "otpauth:"
+        const type = qrCodeData.startsWith('otpauth://hotp/') ? 'HOTP' : 'TOTP';
 
         const digits = parseInt(params.get('digits')) || 6;
         const period = parseInt(params.get('period')) || 30;
@@ -645,8 +634,13 @@ export function getQRCodeCode() {
 
         if (response.ok) {
           const result = await response.json();
-          console.log('密钥保存成功:', result);
-          showCenterToast('✅', t('transferKeyAdded') + newSecret.name);
+          if (result && result.queued && result.offline) {
+            // 离线时只进入本机队列，联网后才真正添加
+            showCenterToast('📥', t('coreQueued'));
+          } else {
+            console.log('密钥保存成功:', result);
+            showCenterToast('✅', t('transferKeyAdded') + newSecret.name);
+          }
           // 刷新密钥列表
           loadSecrets();
 

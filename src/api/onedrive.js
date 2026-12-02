@@ -1,3 +1,5 @@
+import { getPublicAppearance } from './themes.js';
+import { isAppearanceSafeMode } from '../ui/publicAppearance.js';
 import { getRequestLanguage } from '../utils/i18n.js';
 /**
  * OneDrive configuration and OAuth API endpoints.
@@ -23,7 +25,13 @@ import {
 	getOAuthRedirectBase,
 } from '../utils/oauth.js';
 import { getLogger } from '../utils/logger.js';
-import { checkRateLimit, getClientIdentifier, createRateLimitResponse, RATE_LIMIT_PRESETS } from '../utils/rateLimit.js';
+import {
+	checkRateLimit,
+	scopedRateLimitKey,
+	getClientIdentifier,
+	createRateLimitResponse,
+	RATE_LIMIT_PRESETS,
+} from '../utils/rateLimit.js';
 import { createJsonResponse, createErrorResponse } from '../utils/response.js';
 import { validateRequest, cloudDriveConfigSchema, destinationIdSchema, toggleDestinationSchema } from '../utils/validation.js';
 
@@ -244,6 +252,8 @@ export async function handleStartOneDriveOAuth(request, env) {
 }
 
 export async function handleOneDriveOAuthCallback(request, env) {
+	const renderResult = async (payload) =>
+		createOAuthPopupResponse(request, payload, isAppearanceSafeMode(request) ? null : await getPublicAppearance(env));
 	const logger = getLogger(env);
 	const url = new URL(request.url);
 	const state = url.searchParams.get('state');
@@ -258,7 +268,7 @@ export async function handleOneDriveOAuthCallback(request, env) {
 		const errorDescription = url.searchParams.get('error_description');
 
 		if (errorCode) {
-			return createOAuthPopupResponse(request, {
+			return renderResult({
 				success: false,
 				provider: 'onedrive',
 				id: configId,
@@ -287,7 +297,7 @@ export async function handleOneDriveOAuthCallback(request, env) {
 		const messageParts = [testResult.message, result.warning].filter(Boolean);
 
 		if (!testResult.success) {
-			return createOAuthPopupResponse(request, {
+			return renderResult({
 				success: true,
 				severity: 'warning',
 				provider: 'onedrive',
@@ -299,7 +309,7 @@ export async function handleOneDriveOAuthCallback(request, env) {
 			});
 		}
 
-		return createOAuthPopupResponse(request, {
+		return renderResult({
 			success: true,
 			severity: 'success',
 			provider: 'onedrive',
@@ -311,7 +321,7 @@ export async function handleOneDriveOAuthCallback(request, env) {
 		});
 	} catch (error) {
 		logger.error('处理 OneDrive OAuth 回调失败', { error: error.message }, error);
-		return createOAuthPopupResponse(request, {
+		return renderResult({
 			success: false,
 			provider: 'onedrive',
 			id: configId || undefined,
@@ -324,7 +334,7 @@ export async function handleOneDriveOAuthCallback(request, env) {
 
 async function checkSensitiveRateLimit(request, env) {
 	const clientIP = getClientIdentifier(request, 'ip');
-	const rateLimitInfo = await checkRateLimit(clientIP, env, RATE_LIMIT_PRESETS.sensitive);
+	const rateLimitInfo = await checkRateLimit(scopedRateLimitKey('onedrive', clientIP), env, RATE_LIMIT_PRESETS.sensitive);
 	if (!rateLimitInfo.allowed) {
 		return createRateLimitResponse(rateLimitInfo, request);
 	}

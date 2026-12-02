@@ -28,7 +28,7 @@
 ├── 后端 (Worker模块)
 │   ├── 路由处理
 │   ├── API服务
-│   ├── OTP算法（TOTP/HOTP/Steam Guard）
+│   ├── OTP算法（TOTP/HOTP）
 │   ├── JWT 认证
 │   ├── AES-GCM 加密
 │   └── 数据验证
@@ -57,7 +57,7 @@ src/
 │   │   └── otp.js        # OTP 生成
 │   └── favicon.js         # Favicon 代理
 ├── otp/
-│   └── generator.js       # 🔐 TOTP/HOTP/Steam Guard 算法
+│   └── generator.js       # 🔐 TOTP/HOTP 算法
 ├── ui/
 │   ├── page.js           # 🎨 主页面 HTML 生成
 │   ├── quickOtp.js       # 🔢 公开 OTP 输入与验证码页面
@@ -216,19 +216,19 @@ export default {
 
 ### 4. OTP生成模块 (`otp/generator.js`)
 
-**职责**: TOTP/HOTP/Steam Guard 算法实现
+**职责**: TOTP/HOTP 算法实现
 
 **技术规范**:
 
 - **TOTP (RFC 6238)**: 时间步长30秒，HMAC-SHA1/SHA256/SHA512
 - **HOTP (RFC 4226)**: 基于计数器，HMAC-SHA1
-- **Steam Guard**: 自定义5字符编码，字母表 `23456789BCDFGHJKMNPQRTVWXY`
+
+支持 6 位或 8 位数字验证码，不支持 Steam Guard 的 5 位字符验证码。
 
 **核心功能**:
 
 - Base32密钥解码
 - TOTP/HOTP算法实现
-- Steam Guard 编码
 - 时间同步处理
 - OTPAuth URL生成
 
@@ -268,13 +268,15 @@ const otp = binary % 1000000;
 
 **Service Worker 缓存策略**:
 
-- **主页** (`/`): Network First；网络失败时返回缓存，缓存也不存在时返回离线页
+- **主页** (`/`): 联网优先；新页面、恢复壳及必需主题素材全部准备好之后才推广完整离线快照，网络成功不直接覆盖上一套完整快照
+- **懒加载模块** (`/modules/*.js?build=...`): 请求和响应使用同一 `buildId`；旧标签页只能使用对应构建的模块缓存，缺失时提示先保存编辑再刷新
+- **主题资源**: 私有素材需鉴权且不进入公共缓存；已发布不可变资源用于完整主题快照
 - **Favicon 代理**: Cache First
 - **CDN 库** (jsQR, qrcode): 缓存命中后后台更新，首次请求使用 CORS 获取并缓存
 - **API 请求**（Favicon 代理除外）: 请求网络，不缓存响应；支持的密钥写操作遇到网络错误时进入离线同步队列，其他 API 返回错误
 - **其他同源资源**: Network Only；网络错误时返回 503，无 Service Worker 缓存回退
 - **其他外部资源**: Network Only；网络错误时返回空 404，无 Service Worker 缓存回退
-- 缓存名由部署版本生成：`2fa-cache-${SW_VERSION}`
+- 构建身份由实际 Worker 产物的 SHA-256 生成，与展示版本和 `SW_VERSION` 分离。Service Worker 不在激活时直接删除旧缓存；候选快照在 IndexedDB 中比较目标构建、外观修订号和候选代次后才能切换当前指针
 
 **页面结构**:
 
@@ -287,6 +289,29 @@ const otp = binary % 1000000;
 ├── 悬浮操作入口 (添加/扫描/导入/导出/设置)
 └── 模态框 (密钥、工具、同步、还原和偏好设置)
 ```
+
+#### 弹窗关闭约定
+
+主页面弹窗通过 `ui/scripts/modalDismissal.js` 统一处理用户发起的关闭操作：
+
+- 根节点必须声明 `data-dialog-kind="form"`（包含输入、待导入内容）或 `data-dialog-kind="passive"`（展示、格式选择等），用于判断是否存在未保存内容。所有弹窗都支持点击背景关闭，并复用关闭按钮的处理；从弹窗内开始拖动到背景松开不会触发关闭。
+- 关闭按钮使用 `.close-btn`，取消、完成及会离开当前表单的入口标记 `data-dialog-dismiss`。Esc 只处理最上层弹窗，并复用该弹窗的关闭按钮；嵌套确认框的 Esc 表示取消确认。
+- 有未保存内容时，点击背景、关闭按钮、取消和 Esc 均先确认；没有未保存内容时直接关闭。取消确认保留输入，确认放弃后仍执行原来的关闭函数，负责摄像头、计时器及导入状态等清理。保存成功后的程序主动关闭不弹出放弃确认。
+- 常规弹窗通过 `showModal()` / `hideModal()` 管理生命周期。自行创建或显示的弹窗须配对调用 `trackModalOpen()` / `trackModalClosed()`；加载已有表单数据、保存完成或清空表单后用 `markModalSaved()` 更新比较基准。不能在用户仍有未保存编辑时重置基准。
+- 设置偏好自动保存与密码表单分别判断。关闭设置时等待最新一轮编辑的自动保存；保存失败或密码尚未提交时才询问是否放弃。关闭等待上限为 5 秒，超时后允许确认关闭或继续编辑，并明确说明关闭不会撤销已提交的保存。旧关闭流程停止等待后不能再为新编辑发起保存。
+- 动态迁移预览切换语言时原位更新文本，保留节点、选择和关闭会话，避免重建后盖住正在等待的确认框。
+
+行为回归测试位于 `tests/ui/modal-dismissal.test.js`。
+
+#### 主题与外观边界
+
+主题协议和素材规范化位于 `src/themes/`，权威存储由 `src/storage/theme-store.js` 协调，使用现有 `SECRETS_STORE` 中的独立 `appearance:v1` 对象。不要把外观写入密钥的离线队列，也不要将 KV 素材镜像当作主题权威配置。
+
+主程序拥有展示渲染器和动作回调，主题仅声明布局、CSS 和静态素材，不接收原始密钥。预览在无同源权限的 sandbox iframe 中使用示例数据，不启动实际认证、账户请求或验证码业务调度。页面公开 `data-part` 与 `--2fa-*` 接口，内置主题和第三方主题使用同一协议。示例、绑定格式和预算见 [主题作者指南](THEMES.md)。
+
+外观编辑器只在内存中保存当前草稿，不参与偏好设置自动保存；编辑器打开期间和在途请求必须阻止自动刷新。站点名称和 manifest 固定为 2FA，随界面语言翻译。
+
+状态变更先检查 `operationId` 回执及请求摘要，再检查 `expectedRevision`。重试成功请求返回原结果，跨设备冲突返回 `409`，编辑器保留当前修改并提示重新加载。资源清理、配额预留、KV 镜像补写由主题对象和 DO alarm 处理，与密钥对象隔离。
 
 ### 6. 工具模块 (`utils/`)
 
@@ -409,9 +434,17 @@ npx wrangler kv namespace create SECRETS_KV --preview
 
 ```bash
 npm run dev
-# 或
-npx wrangler dev --port 8787
+# 指定本地端口
+npm run dev -- --port 8787
 ```
+
+开发、部署和单文件发布共用 `scripts/build-runtime.js`：esbuild 在内存中生成带固定占位符的完整 Worker，计算 SHA-256 后内嵌为 `buildId`。同一产物得到同一身份；代码改变时即使应用版本未变，构建身份也会改变。
+
+`npm run dev` 监听源码变更，更新 `.wrangler/runtime-dev-<进程号>.js`，使用每进程独立的临时 Wrangler 配置，原 `wrangler.toml` 保持只读。`npm run deploy` 使用相同构建器并保留既有 KV／环境选择规则；`npm run build` 在 `dist/worker.js` 和元数据中写入构建身份。
+
+不要用直接 `wrangler dev` 的未打包源码模式验证主题发布或新版离线功能。缺少有效构建身份时只提供内置界面和全量脚本，不伪造版本；使用项目入口或已打包单文件验证完整功能。
+
+服务器只提供当前构建的懒加载模块，并通过 `X-2FA-Build` 返回身份；不匹配的请求返回明确错误。构建回归需覆盖“旧标签页在部署后首次加载模块”，以及两个候选离线快照逆序完成的情况，确保不会执行错配代码或将当前快照倒退。
 
 ### 开发工具配置
 
@@ -660,7 +693,7 @@ data_hash → 数据变更检测哈希
   "name": "服务名称",            // 显示名称
   "account": "账户名称",         // 可选的账户信息
   "secret": "BASE32SECRET",     // Base32编码的密钥
-  "type": "totp",               // 类型: totp/hotp/steam
+  "type": "totp",               // 类型: totp/hotp
   "algorithm": "SHA1",          // 哈希算法
   "digits": 6,                  // OTP位数
   "period": 30,                 // 时间步长（秒）
@@ -764,7 +797,7 @@ curl -b cookies.txt -X POST https://your-worker.workers.dev/api/secrets \
 
 ### 浏览器扩展开发与测试
 
-Chrome、Edge 与 Firefox 的 Manifest V3 扩展源码位于 `extension/`，扩展版本、浏览器构建与 Worker 部署相互独立。Firefox 使用 `extension/firefox/` 中的适配层和独立构建，要求桌面 Firefox 153 及以上，在普通窗口的默认标签页中使用；不支持容器标签页、隐私窗口或 Android。连接模式有 `session`（网页登录）和 `offline`（网页登录＋离线缓存），默认使用 `session`。两种模式都支持点击扩展、快捷键填充和按页面授权后的自动填充。
+Chrome、Edge 与 Firefox 的 Manifest V3 扩展源码位于 `extension/`，扩展版本、浏览器构建与 Worker 部署相互独立。Firefox 使用 `extension/firefox/` 中的适配层和独立构建，桌面版与 Android 版最低均为 153；仅支持普通标签页，桌面端还要求默认容器，不支持隐私标签页或桌面容器标签页。连接模式有 `session`（网页登录）和 `offline`（网页登录＋离线缓存），默认使用 `session`。两种模式都支持点击扩展、手动复制与填充、按页面授权后的自动填充；快捷键填充仅用于桌面端。
 
 网页登录模式授予实例权限后，后台使用 `credentials: include`、`cache: no-store`、`redirect: error` 直接请求 `/api/secrets` 与 `/api/time`，在单次任务内存中计算 TOTP。此模式需要联网；Cookie 过期后由用户点击“打开 2FA”重新登录，扩展不自动开页或续期。
 
@@ -834,9 +867,27 @@ npm run lint
 
 GitHub Actions 在 `main` 分支推送、PR 和手动触发时运行 lint、扩展覆盖率、Chrome／Edge 构建及浏览器 E2E，并上传测试报告。CI 使用 Playwright Chromium，通过 `EXTENSION_E2E_SKIP_BRANDED=1` 跳过依赖本机 Chrome／Edge 安装的冒烟测试；本地 E2E 默认包含这些测试，未安装对应浏览器时会跳过。
 
-Chrome / Edge 构建输出为 `dist/extension/chrome` 与 `dist/extension/edge`，都可从扩展管理页选择“加载已解压的扩展程序”。Firefox 独立构建输出为 `dist/extension/firefox`，可在 `about:debugging#/runtime/this-firefox` 临时载入其中的 `manifest.json`，浏览器重启后需重新载入。Chrome / Edge 构建会重建 `dist/extension`，之后如需加载 Firefox 包，应重新执行 Firefox 构建命令。安装、设置和快捷键操作见[扩展指南](BROWSER_EXTENSION.md)。代码变更后重新构建、在扩展管理页重新加载，并刷新目标标签页；无需为扩展保留或刷新实例标签页。
+Chrome / Edge 构建输出为 `dist/extension/chrome` 与 `dist/extension/edge`，桌面端可从扩展管理页选择“加载已解压的扩展程序”。Firefox 独立构建输出为 `dist/extension/firefox`，桌面端可在 `about:debugging#/runtime/this-firefox` 临时载入其中的 `manifest.json`，浏览器重启后需重新载入。Chrome / Edge 构建会重建 `dist/extension`，之后如需加载 Firefox 包，应重新执行 Firefox 构建命令。安装、设置和快捷键操作见[扩展指南](BROWSER_EXTENSION.md)。代码变更后重新构建、在扩展管理页重新加载，并刷新目标标签页；无需为扩展保留或刷新实例标签页。
 
 测试覆盖 TOTP 标准向量、API 与消息校验、缓存和权限边界、账户匹配、输入识别及导航竞态。浏览器 E2E 使用本地测试页面验证在线取码、离线缓存、自动填充和会话恢复；`tests/extension/e2e/branded.spec.js` 使用原始构建检查工具栏弹窗与 `activeTab` 填充。
+
+当前浏览器 E2E 运行在桌面 Chromium / Chrome / Edge；将视口缩小到手机尺寸只验证布局，不代表 Android 实机通过。Firefox Android 适配已加入源码，尚未完成 Android 实机验收，兼容的商店新版待发布。Edge Android 已有用户实测可用，但尚未加入 Android 自动化测试。
+
+Firefox Android 的全屏扩展弹窗会遮住目标文档。手动填充由后台核验 Android 平台、当前活动标签页，以及精确匹配的 `moz-extension://` 弹窗仍可见、拥有焦点和本次请求 nonce 后，才允许操作被弹窗遮住的文档；准备输入框与发送验证码前均重新核验。此许可不适用于自动填充，也不能在发送验证码时临时升级，原有文档 ID、页面路径、登录账户与一次性 nonce 检查继续生效。安卓缺少 `cookieStoreId` 时必须先通过原生平台检测，桌面容器和隐私隔离不放宽；缺少快捷键与窗口 API 时分别跳过注册、只激活标签页。
+
+Firefox Android 开发验证需要安装 Android Platform Tools，并在手机启用 USB 调试及 Firefox 的 USB 远程调试；连接手机、批准调试后，用 `adb devices` 确认设备。构建 Firefox 扩展后，可按实际设备 ID 和 Firefox 应用包名运行：
+
+```bash
+npx web-ext run --target=firefox-android --source-dir=dist/extension/firefox --android-device=<设备ID> --firefox-apk=<Firefox应用包名>
+```
+
+浏览器版本须满足 153；此流程供开发时临时加载验证，普通用户应等待兼容 Android 的商店签名版本。实机验收请记录手机系统、浏览器版本和扩展版本，并使用专用测试账户完成：
+
+1. 在普通标签页登录 HTTPS 测试实例，从浏览器扩展菜单打开设置并授权连接；关闭实例页后仍可查看和复制验证码。
+2. 分别检查“打开 2FA”在实例页已打开和未打开时的行为；在目标验证码页面打开全屏扩展弹窗，手动填充单框及分格验证码，并检查无法定位时的提示与确认重试。填充进行中关闭弹窗、切换标签页或退到后台，应停止向原目标发送验证码。
+3. 允许一次页面自动填充，批准权限后返回目标页并重新访问；确认只有已授权路径自动填充，撤销权限后停止。Android 不验收桌面快捷键。
+4. 检查窄屏、横屏、软键盘展开时的搜索和底部操作；开启离线使用并同步后断网取码，关闭离线使用后确认缓存清除。
+5. 确认隐私标签页不可使用扩展；桌面 Firefox 回归默认标签页、容器隔离及快捷键，避免 Android 适配放宽桌面限制。
 
 自动化中的本地测试权限和预授权不改变正式构建，也不能覆盖原生权限提示、键盘快捷键及所有真实网站的行为。浏览器或权限逻辑变更后，应在目标浏览器检查这些交互及真实 HTTPS 实例的连接。
 

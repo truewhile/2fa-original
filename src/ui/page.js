@@ -8,26 +8,53 @@ import { getStyles } from './styles/index.js';
 import { getScripts, getCoreScripts } from './scripts/index.js';
 import { dialogIcon } from './dialogIcons.js';
 import { APP_VERSION } from '../utils/version.js';
+import { APP_LINKS } from './scripts/versionCheck.js';
+import { getPageSecurityHeaders } from '../utils/security.js';
+import { getEnabledCustomCode, sanitizeCustomCode } from '../utils/settings.js';
 import { LANGUAGE_OPTIONS, normalizeLanguage } from '../shared/languages.js';
+import { getAppearanceHead } from './appearance.js';
+import { getBuildId } from '../utils/build.js';
+import { getShellConfigId, getRuntimeTuple, getAdminCodeId } from './runtimeIdentity.js';
+import { getPublicAppearanceHead } from './publicAppearance.js';
 
 /**
  * 创建主页面（密钥管理界面）
  * @param {Object} options - 配置选项
  * @param {boolean} options.lazyLoad - 是否启用懒加载（默认true）
+ * @param {string} options.customCode - 管理员保存的自定义 HTML、样式及脚本
+ * @param {Array} options.customCodes - 多条自定义代码，按顺序加载启用的条目
  * @returns {Response} HTML响应
  */
 export async function createMainPage(options = {}) {
-	const { lazyLoad = true } = options;
+	const { lazyLoad = true, customCode = '', customCodes, appearance = null, safeMode = false, buildId = getBuildId() } = options;
 
 	// 构建完整的HTML内容
-	const html = buildCompleteHTML(lazyLoad);
+	const enabledCode = customCodes === undefined ? sanitizeCustomCode(customCode) : getEnabledCustomCode({ customCodes });
+	const adminCodeId = await getAdminCodeId(safeMode ? '' : enabledCode);
+	const shellConfigId = await getShellConfigId({ appearance, adminCodeId, safeMode });
+	const recoveryConfigId = safeMode ? shellConfigId : await getShellConfigId({ safeMode: true });
+	const tuple = getRuntimeTuple(appearance, buildId, safeMode);
+	const html = buildCompleteHTML(safeMode ? false : lazyLoad, safeMode ? '' : enabledCode, safeMode ? null : appearance, {
+		buildId,
+		safeMode,
+		shellConfigId,
+		adminCodeId,
+		recoveryConfigId,
+	});
 
 	return new Response(html, {
 		headers: {
+			...getPageSecurityHeaders(),
 			'Content-Type': 'text/html',
 			'Cache-Control': 'no-cache, no-store, must-revalidate',
 			Pragma: 'no-cache',
 			Expires: '0',
+			'X-2FA-Build': buildId,
+			'X-2FA-Appearance-Revision': String(safeMode ? 0 : appearance?.revision || 0),
+			'X-2FA-SDK-Api-Version': '1',
+			'X-2FA-Package-Id': tuple.packageId || '',
+			'X-2FA-Runtime-Mode': tuple.mode,
+			'X-2FA-Shell-Config': shellConfigId,
 		},
 	});
 }
@@ -36,14 +63,28 @@ export async function createMainPage(options = {}) {
  * 构建完整的HTML内容
  * @param {boolean} lazyLoad - 是否启用懒加载
  */
-function buildCompleteHTML(lazyLoad = true) {
-	return getHTMLStart() + getStyles() + getHTMLBody() + getHTMLScripts(lazyLoad) + getHTMLEnd();
+function buildCompleteHTML(lazyLoad = true, customCode = '', appearance = null, context = {}) {
+	// Render trusted administrator code as HTML so native script ordering and
+	// DOMContentLoaded/load handlers work, including external scripts.
+	return (
+		getHTMLStart(context.safeMode) +
+		getAppearanceHead(appearance, context) +
+		getStyles().replace(
+			/<\/head>$/,
+			() => getPublicAppearanceHead(appearance, { surface: 'host', safeMode: context.safeMode }) + '</head>',
+		) +
+		getHTMLBody(appearance) +
+		getHTMLScripts(lazyLoad) +
+		customCode +
+		getHTMLEnd()
+	);
 }
 
 /**
  * HTML文档开始部分
  */
-function getHTMLStart() {
+function getHTMLStart(safeMode = false) {
+	const recoveryQuery = safeMode ? '?safeMode=1' : '';
 	return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -52,7 +93,7 @@ function getHTMLStart() {
   <title>2FA - 密钥管理器</title>
 
   <!-- PWA Manifest -->
-  <link rel="manifest" href="/manifest.json">
+  <link rel="manifest" href="/manifest.json${recoveryQuery}">
 
   <!-- PWA Meta Tags -->
   <meta name="application-name" content="2FA">
@@ -64,19 +105,19 @@ function getHTMLStart() {
   <meta name="apple-mobile-web-app-title" content="2FA">
   
   <!-- iOS Icons -->
-  <link rel="apple-touch-icon" href="/icon-192.png">
-  <link rel="apple-touch-icon" sizes="180x180" href="/icon-192.png">
-  <link rel="apple-touch-icon" sizes="152x152" href="/icon-192.png">
-  <link rel="apple-touch-icon" sizes="120x120" href="/icon-192.png">
+  <link rel="apple-touch-icon" href="/icon-192.png${recoveryQuery}">
+  <link rel="apple-touch-icon" sizes="180x180" href="/icon-192.png${recoveryQuery}">
+  <link rel="apple-touch-icon" sizes="152x152" href="/icon-192.png${recoveryQuery}">
+  <link rel="apple-touch-icon" sizes="120x120" href="/icon-192.png${recoveryQuery}">
   
   <!-- Favicon -->
-  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
-  <link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png">
-  <link rel="shortcut icon" href="/icon-192.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png${recoveryQuery}">
+  <link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png${recoveryQuery}">
+  <link rel="shortcut icon" href="/icon-192.png${recoveryQuery}">
   
   <!-- Microsoft Tiles -->
   <meta name="msapplication-TileColor" content="#2196F3">
-  <meta name="msapplication-TileImage" content="/icon-192.png">
+  <meta name="msapplication-TileImage" content="/icon-192.png${recoveryQuery}">
   <meta name="msapplication-config" content="none">
   
   <!-- PWA Display -->
@@ -137,32 +178,25 @@ function getHTMLStart() {
 /**
  * HTML样式部分 - 包含所有原版样式
  */
-function getHTMLBody() {
+function getHTMLBody(appearance = null) {
+	const appTheme = appearance?.kind === 'app' || appearance?.manifest?.themeApiVersion === 2;
 	return `
 <body class="fluent-app">
+  ${
+		appTheme
+			? `<section id="appThemeStartup" role="status" aria-live="polite" aria-atomic="true">
+    <p class="app-theme-status-message" data-i18n="loading">加载中...</p>
+    <a id="appThemeStartupRecovery" href="/?safeMode=1" data-i18n="appearanceUseDefault">使用默认界面</a>
+  </section>`
+			: ''
+	}
+  <div id="appThemeRuntimeStatus" class="app-theme-status" role="status" aria-live="polite" aria-atomic="true" tabindex="-1" hidden></div>
+  <div id="appReleaseNotice" class="app-release-notice" role="status" hidden></div>
+  <main id="appThemeRoot" hidden></main>
+  <div id="hostThemePanels" hidden></div>
+  <div id="officialThemeRoot">
   <div class="container">
     <div class="content">
-      <div
-        id="clockWarning"
-        class="clock-warning"
-        role="status"
-        aria-live="polite"
-        aria-atomic="true"
-        hidden
-      >
-        <div class="clock-warning-message">
-          <span class="clock-warning-icon" aria-hidden="true">${dialogIcon('warning')}</span>
-          <span id="clockWarningText" class="clock-warning-text" data-i18n="clockWarningText">本地时间可能不准确，验证码可能无效。</span>
-        </div>
-        <button
-          type="button"
-          id="clockSyncRetryButton"
-          class="clock-sync-retry-button"
-          data-i18n="clockSyncRetryButton"
-          onclick="retryClockSync()"
-        >重新校时</button>
-      </div>
-
       <div class="search-section">
         <div class="search-container">
           <!-- 防止浏览器自动填充的隐藏输入框 -->
@@ -264,6 +298,16 @@ function getHTMLBody() {
         <p id="offlineQueueFeedback" role="status" hidden></p>
         <ul id="offlineQueueList" class="offline-queue-list" hidden></ul>
       </section>
+
+      <section id="hiddenSecrets" class="offline-queue" aria-label="未显示的账户" hidden data-i18n-aria-label="pageHiddenAccounts">
+        <div class="offline-queue-header">
+          <span id="hiddenSecretsSummary"></span>
+          <div class="offline-queue-actions">
+            <button id="hiddenSecretsToggle" type="button" class="btn btn-secondary btn-sm" aria-expanded="false" aria-controls="hiddenSecretsList" onclick="toggleHiddenSecretsDetails()" hidden data-i18n="offlineQueueView">查看</button>
+          </div>
+        </div>
+        <ul id="hiddenSecretsList" class="offline-queue-list" hidden></ul>
+      </section>
       
       <div id="loading" class="loading">
         <div data-i18n="loadingSecrets">正在加载密钥...</div>
@@ -281,10 +325,11 @@ function getHTMLBody() {
       </div>
     </div>
   </div>
+  </div>
   
   
   <!-- 二维码扫描器模态框 -->
-  <div id="qrScanModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="qrScanModalTitle">
+  <div id="qrScanModal" class="modal fab-modal" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="qrScanModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="qrScanModalTitle" data-i18n="qrScanModalTitle">扫描二维码添加密钥</h2>
@@ -331,11 +376,11 @@ function getHTMLBody() {
   </div>
   
   <!-- 添加/编辑密钥模态框 -->
-  <div id="secretModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div id="secretModal" class="modal fab-modal" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="modalTitle" data-i18n="addSecretTitle">添加新密钥</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideSecretModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideSecretModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
       
       <form id="secretForm" onsubmit="handleSubmit(event)" autocomplete="off">
@@ -418,7 +463,7 @@ function getHTMLBody() {
         </div>
         
         <div class="form-actions">
-          <button type="button" class="btn btn-secondary" onclick="hideSecretModal()" data-i18n="cancel">取消</button>
+          <button type="button" class="btn btn-secondary" data-dialog-dismiss onclick="hideSecretModal()" data-i18n="cancel">取消</button>
           <button type="submit" class="btn btn-primary" id="submitBtn" data-i18n="save">保存</button>
         </div>
       </form>
@@ -426,11 +471,11 @@ function getHTMLBody() {
   </div>
 
   <!-- 批量导入模态框 -->
-  <div id="importModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="importModalTitle">
+  <div id="importModal" class="modal fab-modal" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="importModalTitle">
     <div class="modal-content import-modal-compact">
       <div class="modal-header">
         <h2 id="importModalTitle" data-i18n="pageImportTitle">批量导入密钥</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideImportModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideImportModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
 
       <!-- 隐藏的文件输入 -->
@@ -465,7 +510,7 @@ function getHTMLBody() {
 
       <!-- 小提示 -->
       <div class="import-tips">
-        <span class="import-tip"><span data-i18n="pageImportGoogle">从 Google Authenticator 导入？</span><a href="javascript:void(0)" onclick="hideImportModal(); showQRScanner();" data-i18n="pageScanMigration">扫描迁移二维码</a></span>
+        <span class="import-tip"><span data-i18n="pageImportGoogle">从 Google Authenticator 导入？</span><a href="javascript:void(0)" data-dialog-dismiss onclick="hideImportModal(); showQRScanner();" data-i18n="pageScanMigration">扫描迁移二维码</a></span>
       </div>
 
       <!-- 格式说明（可折叠） -->
@@ -517,18 +562,18 @@ function getHTMLBody() {
 
       <!-- 操作按钮 -->
       <div class="form-actions import-form-actions">
-        <button type="button" class="btn btn-secondary" onclick="hideImportModal()" data-i18n="cancel">取消</button>
+        <button type="button" class="btn btn-secondary" data-dialog-dismiss onclick="hideImportModal()" data-i18n="cancel">取消</button>
         <button type="button" class="btn btn-primary" onclick="executeImport()" id="executeImportBtn" disabled data-i18n="pageImport">导入</button>
       </div>
     </div>
   </div>
 
   <!-- 还原配置模态框 -->
-  <div id="restoreModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="restoreModalTitle">
+  <div id="restoreModal" class="modal fab-modal" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="restoreModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="restoreModalTitle" data-i18n="restoreModalTitle">还原配置</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" data-i18n-aria-label="close" onclick="hideRestoreModal()">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-i18n-aria-label="close" data-dialog-dismiss onclick="hideRestoreModal()">${dialogIcon('close')}</button>
       </div>
       
       <div class="restore-instructions">
@@ -547,6 +592,7 @@ function getHTMLBody() {
             </select>
           </div>
           <div class="backup-actions">
+            <button type="button" class="btn btn-outline" onclick="createBackupNow()" id="createBackupBtn" data-i18n="createBackupBtn">立即创建备份</button>
             <button type="button" class="btn btn-outline" onclick="loadBackupList()" data-i18n="restoreRefresh">刷新</button>
             <button type="button" class="btn btn-outline" onclick="exportSelectedBackup()" id="exportBackupBtn" data-i18n="restoreExport" disabled>导出备份</button>
             <input type="file" id="restoreBackupFileInput" accept=".txt,.csv,.json,.html" style="display: none;" onchange="handleRestoreBackupFile(event)">
@@ -570,22 +616,22 @@ function getHTMLBody() {
       </div>
       
       <div class="modal-actions">
-        <button type="button" class="btn btn-outline" onclick="hideRestoreModal()" data-i18n="cancel">取消</button>
+        <button type="button" class="btn btn-outline" data-dialog-dismiss onclick="hideRestoreModal()" data-i18n="cancel">取消</button>
         <button type="button" class="btn btn-danger" onclick="confirmRestore()" id="confirmRestoreBtn" data-i18n="restoreConfirm" disabled>确认还原</button>
       </div>
     </div>
   </div>
   
   <!-- 实用工具模态框 -->
-  <div id="toolsModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="toolsModalTitle">
+  <div id="toolsModal" class="modal fab-modal" data-dialog-kind="passive" role="dialog" aria-modal="true" aria-labelledby="toolsModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="toolsModalTitle" data-i18n="pageTools">实用工具</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideToolsModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideToolsModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
       
       <div class="tools-list">
-        <button type="button" class="tool-item" onclick="showQRScanAndDecode()">
+        <button type="button" class="tool-item" onclick="openToolsFromMenu('qr-decode')">
           <div class="tool-icon">${dialogIcon('qr')}</div>
           <div class="tool-content">
             <div class="tool-title" data-i18n="toolQrDecodeTitle">二维码解析</div>
@@ -593,7 +639,7 @@ function getHTMLBody() {
           </div>
         </button>
         
-        <button type="button" class="tool-item" onclick="showQRGenerateTool()">
+        <button type="button" class="tool-item" onclick="openToolsFromMenu('qr-generate')">
           <div class="tool-icon">${dialogIcon('qr')}</div>
           <div class="tool-content">
             <div class="tool-title" data-i18n="toolQrGenTitle">二维码生成</div>
@@ -601,7 +647,7 @@ function getHTMLBody() {
           </div>
         </button>
 
-        <button type="button" class="tool-item" onclick="showBase32Tool()">
+        <button type="button" class="tool-item" onclick="openToolsFromMenu('base32')">
           <div class="tool-icon">${dialogIcon('code')}</div>
           <div class="tool-content">
             <div class="tool-title" data-i18n="toolBase32Title">Base32 编解码</div>
@@ -609,7 +655,7 @@ function getHTMLBody() {
           </div>
         </button>
 
-        <button type="button" class="tool-item" onclick="showTimestampTool()">
+        <button type="button" class="tool-item" onclick="openToolsFromMenu('timestamp')">
           <div class="tool-icon">${dialogIcon('clock')}</div>
           <div class="tool-content">
             <div class="tool-title" data-i18n="pageTimestampTitle">时间戳工具</div>
@@ -617,7 +663,7 @@ function getHTMLBody() {
           </div>
         </button>
 
-        <button type="button" class="tool-item" onclick="showKeyCheckTool()">
+        <button type="button" class="tool-item" onclick="openToolsFromMenu('key-check')">
           <div class="tool-icon">${dialogIcon('check')}</div>
           <div class="tool-content">
             <div class="tool-title" data-i18n="toolKeyCheckerTitle">密钥检查器</div>
@@ -625,7 +671,7 @@ function getHTMLBody() {
           </div>
         </button>
 
-        <button type="button" class="tool-item" onclick="showKeyGeneratorTool()">
+        <button type="button" class="tool-item" onclick="openToolsFromMenu('key-generate')">
           <div class="tool-icon">${dialogIcon('key')}</div>
           <div class="tool-content">
             <div class="tool-title" data-i18n="toolKeyGenTitle">密钥生成器</div>
@@ -637,11 +683,11 @@ function getHTMLBody() {
   </div>
 
   <!-- 二维码生成工具模态框 -->
-  <div id="qrGenerateModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="qrGenerateModalTitle">
+  <div id="qrGenerateModal" class="modal fab-modal" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="qrGenerateModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="qrGenerateModalTitle" data-i18n="toolQrGenTitle">二维码生成</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideQRGenerateModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideQRGenerateModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
       
       <div class="tool-section">
@@ -660,7 +706,7 @@ function getHTMLBody() {
       <div class="tool-section" id="qrResultSection" style="display: none;">
         <div class="section-title" data-i18n="pageGeneratedQr">生成的二维码</div>
         <div class="qr-display">
-          <img id="generatedQRCode" class="qr-image" style="max-width: 300px; border-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,0.1);" />
+          <img id="generatedQRCode" class="qr-image host-qr-image" style="max-width: 300px;" />
           <div class="qr-tip" style="margin-top: 10px; font-size: var(--dialog-caption-size); color: var(--text-tertiary);" data-i18n="pageSaveImageHint">长按保存图片</div>
         </div>
       </div>
@@ -672,11 +718,11 @@ function getHTMLBody() {
   </div>
   
   <!-- Base32编解码工具模态框 -->
-  <div id="base32Modal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="base32ModalTitle">
+  <div id="base32Modal" class="modal fab-modal" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="base32ModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="base32ModalTitle" data-i18n="toolBase32Title">Base32 编解码</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideBase32Modal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideBase32Modal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
       
       <div class="tool-section">
@@ -692,7 +738,7 @@ function getHTMLBody() {
             <button class="btn btn-primary" onclick="encodeBase32()" data-i18n="pageEncode">编码</button>
             <button class="btn btn-info" onclick="copyEncodedText()" data-i18n="copy">复制</button>
           </div>
-          <div id="encodedResult" class="result-text" style="margin-top: 10px; padding: 10px; background: var(--bg-secondary); border-radius: 6px; font-family: monospace; font-size: var(--dialog-caption-size); min-height: 0; word-break: break-all; display: none; color: var(--text-primary);"></div>
+          <div id="encodedResult" class="result-text" style="display: none;"></div>
         </div>
       </div>
       
@@ -711,7 +757,7 @@ function getHTMLBody() {
             <button class="btn btn-primary" onclick="decodeBase32()" data-i18n="pageDecode">解码</button>
             <button class="btn btn-info" onclick="copyDecodedText()" data-i18n="copy">复制</button>
           </div>
-          <div id="decodedResult" class="result-text" style="margin-top: 10px; padding: 10px; background: var(--bg-secondary); border-radius: 6px; font-family: monospace; font-size: var(--dialog-caption-size); min-height: 0; word-break: break-all; display: none; color: var(--text-primary);"></div>
+          <div id="decodedResult" class="result-text" style="display: none;"></div>
         </div>
       </div>
       
@@ -720,16 +766,16 @@ function getHTMLBody() {
   </div>
   
   <!-- 时间戳工具模态框 -->
-  <div id="timestampModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="timestampModalTitle">
+  <div id="timestampModal" class="modal fab-modal" data-dialog-kind="passive" role="dialog" aria-modal="true" aria-labelledby="timestampModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="timestampModalTitle" data-i18n="pageTimestampTitle">时间戳工具</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideTimestampModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideTimestampModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
       
       <div class="tool-section">
         <div class="section-title" data-i18n="pageTotpTime">TOTP 时间信息</div>
-        <div class="time-info" style="background: var(--bg-secondary); padding: 15px; border-radius: 4px; margin-bottom: 15px;">
+        <div class="time-info">
           <div class="info-item" style="display: flex; justify-content: space-between; margin-bottom: 8px;">
             <span class="label" style="font-weight: 600; color: var(--text-primary);" data-i18n="pageCurrentTimestamp">当前时间戳:</span>
             <span class="value" id="currentTimestamp" style="font-family: monospace; color: var(--text-primary);"></span>
@@ -766,11 +812,11 @@ function getHTMLBody() {
   </div>
   
   <!-- 密钥检查器模态框 -->
-  <div id="keyCheckModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="keyCheckModalTitle">
+  <div id="keyCheckModal" class="modal fab-modal" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="keyCheckModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="keyCheckModalTitle" data-i18n="toolKeyCheckerTitle">密钥检查器</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideKeyCheckModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideKeyCheckModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
       
       <div class="tool-section">
@@ -788,7 +834,7 @@ function getHTMLBody() {
       
       <div class="tool-section" id="keyCheckResult" style="display: none;">
         <div class="section-title" data-i18n="pageKeyCheckResult">检查结果</div>
-        <div id="checkResultContent" class="check-result" style="padding: 15px; border-radius: 4px; margin-bottom: 15px;">
+        <div id="checkResultContent" class="check-result">
           <!-- 结果内容将在这里动态生成 -->
         </div>
       </div>
@@ -798,11 +844,11 @@ function getHTMLBody() {
   </div>
   
   <!-- 二维码解析工具模态框 -->
-  <div id="qrDecodeModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="qrDecodeModalTitle">
+  <div id="qrDecodeModal" class="modal fab-modal" data-dialog-kind="passive" role="dialog" aria-modal="true" aria-labelledby="qrDecodeModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="qrDecodeModalTitle" data-i18n="toolQrDecodeTitle">二维码解析</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideQRDecodeModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideQRDecodeModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
       
       <div class="tool-section">
@@ -819,12 +865,12 @@ function getHTMLBody() {
             <div class="video-wrapper">
               <video id="decodeScannerVideo" autoplay playsinline muted></video>
               <div class="scanner-overlay" style="position: absolute; top: 0; left: 0; right: 0; bottom: 0; pointer-events: none;">
-                <div class="scanner-frame" style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 60%; height: 60%; border: 2px solid #fff; border-radius: 4px;"></div>
+                <div class="scanner-frame" style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 60%; height: 60%; border: 2px solid #fff;"></div>
               </div>
             </div>
           </div>
           <div id="decodeScannerStatus" class="scanner-status" style="text-align: center; margin: 10px 0; font-size: var(--dialog-body-size); color: var(--text-secondary);" data-i18n="scannerStarting">正在启动摄像头...</div>
-          <div id="decodeScannerError" class="scanner-error" style="display: none; text-align: center; margin: 10px 0; padding: 10px; background: var(--danger-light); border: 1px solid var(--border-error); border-radius: 6px; color: var(--danger-dark);">
+          <div id="decodeScannerError" class="scanner-error decode-scanner-error" style="display: none;">
             <div id="decodeErrorMessage"></div>
             <button class="btn btn-primary" onclick="retryDecodeCamera()" style="margin-top: 10px;" data-i18n="retry">重试</button>
           </div>
@@ -833,7 +879,7 @@ function getHTMLBody() {
       
       <div class="tool-section" id="decodeResultSection" style="display: none;">
         <div class="section-title" data-i18n="pageDecodedResult">解析结果</div>
-        <div class="decode-result" style="background: var(--bg-secondary); padding: 15px; border-radius: 4px; margin-bottom: 15px;">
+        <div class="decode-result">
           <div class="result-content" id="decodeResultContent" style="font-family: monospace; font-size: var(--dialog-body-size); word-break: break-all; line-height: 1.5; max-height: 200px; overflow-y: auto; color: var(--text-primary);"></div>
           <div class="result-actions" style="display: flex; gap: 10px; margin-top: 15px;">
             <button class="btn btn-info" onclick="copyDecodeResult()" style="flex: 1;" data-i18n="pageCopyContent">复制内容</button>
@@ -842,7 +888,7 @@ function getHTMLBody() {
         </div>
         <div class="qr-section" id="decodeQRSection" style="display: none; text-align: center;">
           <div class="qr-title" style="font-weight: 600; margin-bottom: 10px; color: var(--text-primary);" data-i18n="pageRegeneratedQr">重新生成的二维码</div>
-          <img id="decodeQRCode" class="qr-code" style="max-width: 200px; border-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,0.1);" />
+          <img id="decodeQRCode" class="qr-code host-qr-image" style="max-width: 200px;" />
           <div class="qr-tip" style="margin-top: 8px; font-size: var(--dialog-caption-size); color: var(--text-tertiary);" data-i18n="pageQrPreviewHint">点击二维码可以预览</div>
         </div>
       </div>
@@ -852,11 +898,11 @@ function getHTMLBody() {
   </div>
   
   <!-- 密钥生成器模态框 -->
-  <div id="keyGeneratorModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="keyGeneratorModalTitle">
+  <div id="keyGeneratorModal" class="modal fab-modal" data-dialog-kind="passive" role="dialog" aria-modal="true" aria-labelledby="keyGeneratorModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="keyGeneratorModalTitle" data-i18n="toolKeyGenTitle">密钥生成器</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideKeyGeneratorModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideKeyGeneratorModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
       
       <div class="tool-section">
@@ -875,7 +921,7 @@ function getHTMLBody() {
       
       <div class="tool-section" id="keyResultSection" style="display: none;">
         <div class="section-title" data-i18n="pageGeneratedResult">生成结果</div>
-        <div class="key-result" style="padding: 15px; border-radius: 4px; margin-bottom: 15px; background: var(--bg-secondary);">
+        <div class="key-result">
           <div class="key-text" id="generatedKeyText" style="font-family: monospace; font-size: var(--dialog-body-size); font-weight: 600; text-align: center; margin-bottom: 15px; word-break: break-all; color: var(--text-primary);"></div>
           <div class="key-actions" style="display: flex; justify-content: center;">
             <button class="btn btn-info" onclick="copyGeneratedKey()" data-i18n="pageCopyKey">复制密钥</button>
@@ -888,11 +934,11 @@ function getHTMLBody() {
   </div>
 
   <!-- WebDAV 同步配置模态框 -->
-  <div id="webdavModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="webdavModalTitle">
+  <div id="webdavModal" class="modal fab-modal" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="webdavModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="webdavModalTitle" data-i18n="syncWebdavTitle">WebDAV 同步</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideWebdavModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideWebdavModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
 
       <div class="tool-section">
@@ -936,7 +982,7 @@ function getHTMLBody() {
               <button class="btn btn-info" id="webdavTestBtn" onclick="testWebdavConnection()" style="flex: 1;" data-i18n="pageTestConnection">测试连接</button>
               <button class="btn btn-primary" id="webdavSaveBtn" onclick="saveWebdavConfig()" style="flex: 1;" data-i18n="save">保存</button>
             </div>
-            <button class="btn" onclick="hideWebdavForm()" style="width: 100%;" data-i18n="cancel">取消</button>
+            <button class="btn" data-dialog-dismiss onclick="hideWebdavForm()" style="width: 100%;" data-i18n="cancel">取消</button>
           </div>
         </div>
 
@@ -949,11 +995,11 @@ function getHTMLBody() {
   </div>
 
   <!-- S3 同步配置模态框 -->
-  <div id="s3Modal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="s3ModalTitle">
+  <div id="s3Modal" class="modal fab-modal" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="s3ModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="s3ModalTitle" data-i18n="syncS3Title">S3 同步</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideS3Modal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideS3Modal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
 
       <div class="tool-section">
@@ -1007,7 +1053,7 @@ function getHTMLBody() {
               <button class="btn btn-info" id="s3TestBtn" onclick="testS3Connection()" style="flex: 1;" data-i18n="pageTestConnection">测试连接</button>
               <button class="btn btn-primary" id="s3SaveBtn" onclick="saveS3Config()" style="flex: 1;" data-i18n="save">保存</button>
             </div>
-            <button class="btn" onclick="hideS3Form()" style="width: 100%;" data-i18n="cancel">取消</button>
+            <button class="btn" data-dialog-dismiss onclick="hideS3Form()" style="width: 100%;" data-i18n="cancel">取消</button>
           </div>
         </div>
 
@@ -1020,15 +1066,15 @@ function getHTMLBody() {
   </div>
 
   <!-- OneDrive 同步配置模态框 -->
-  <div id="oneDriveModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="oneDriveModalTitle">
+  <div id="oneDriveModal" class="modal fab-modal" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="oneDriveModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="oneDriveModalTitle" data-i18n="syncOneDriveTitle">OneDrive 同步</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideOneDriveModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideOneDriveModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
 
       <div class="tool-section">
-        <div id="oneDriveOauthWarning" class="advanced-info" style="display:none; margin-bottom: 12px; padding: 12px; border-radius: 6px; font-size: var(--dialog-caption-size); color: var(--warning-color, #b45309); background: var(--bg-secondary); line-height: 1.6;"></div>
+        <div id="oneDriveOauthWarning" class="advanced-info oauth-warning" style="display:none;"></div>
 
         <div id="oneDriveDestinationList" style="margin-bottom: 15px;"></div>
 
@@ -1049,10 +1095,10 @@ function getHTMLBody() {
             </div>
 
             <div style="display: flex; gap: 10px; margin-bottom: 8px;">
-              <button class="btn btn-info" id="oneDriveAuthorizeBtn" onclick="authorizeOneDriveDest(document.getElementById('oneDriveEditId').value)" style="flex: 1;" data-i18n="pageSaveAuthorize">保存并授权</button>
+              <button class="btn btn-info" id="oneDriveAuthorizeBtn" onclick="authorizeOneDriveDest(document.getElementById('oneDriveEditId').value, { saveForm: true })" style="flex: 1;" data-i18n="pageSaveAuthorize">保存并授权</button>
               <button class="btn btn-primary" id="oneDriveSaveBtn" onclick="saveOneDriveConfig()" style="flex: 1;" data-i18n="save">保存</button>
             </div>
-            <button class="btn" onclick="hideOneDriveForm()" style="width: 100%;" data-i18n="cancel">取消</button>
+            <button class="btn" data-dialog-dismiss onclick="hideOneDriveForm()" style="width: 100%;" data-i18n="cancel">取消</button>
           </div>
         </div>
 
@@ -1065,15 +1111,15 @@ function getHTMLBody() {
   </div>
 
   <!-- Google Drive 同步配置模态框 -->
-  <div id="googleDriveModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="googleDriveModalTitle">
+  <div id="googleDriveModal" class="modal fab-modal" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="googleDriveModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="googleDriveModalTitle" data-i18n="syncGoogleDriveTitle">Google Drive 同步</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideGoogleDriveModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideGoogleDriveModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
 
       <div class="tool-section">
-        <div id="googleDriveOauthWarning" class="advanced-info" style="display:none; margin-bottom: 12px; padding: 12px; border-radius: 6px; font-size: var(--dialog-caption-size); color: var(--warning-color, #b45309); background: var(--bg-secondary); line-height: 1.6;"></div>
+        <div id="googleDriveOauthWarning" class="advanced-info oauth-warning" style="display:none;"></div>
 
         <div id="googleDriveDestinationList" style="margin-bottom: 15px;"></div>
 
@@ -1094,10 +1140,10 @@ function getHTMLBody() {
             </div>
 
             <div style="display: flex; gap: 10px; margin-bottom: 8px;">
-              <button class="btn btn-info" id="googleDriveAuthorizeBtn" onclick="authorizeGoogleDriveDest(document.getElementById('googleDriveEditId').value)" style="flex: 1;" data-i18n="pageSaveAuthorize">保存并授权</button>
+              <button class="btn btn-info" id="googleDriveAuthorizeBtn" onclick="authorizeGoogleDriveDest(document.getElementById('googleDriveEditId').value, { saveForm: true })" style="flex: 1;" data-i18n="pageSaveAuthorize">保存并授权</button>
               <button class="btn btn-primary" id="googleDriveSaveBtn" onclick="saveGoogleDriveConfig()" style="flex: 1;" data-i18n="save">保存</button>
             </div>
-            <button class="btn" onclick="hideGoogleDriveForm()" style="width: 100%;" data-i18n="cancel">取消</button>
+            <button class="btn" data-dialog-dismiss onclick="hideGoogleDriveForm()" style="width: 100%;" data-i18n="cancel">取消</button>
           </div>
         </div>
 
@@ -1110,11 +1156,11 @@ function getHTMLBody() {
   </div>
 
   <!-- 设置模态框 -->
-  <div id="settingsModal" class="modal fab-modal-lg" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+  <div id="settingsModal" class="modal fab-modal-lg" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
     <div class="modal-content settings-modal-content">
       <div class="modal-header">
         <h2 id="settingsModalTitle" data-i18n="settingsTitle">设置</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideSettingsModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideSettingsModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
       <div class="settings-layout">
         <div class="settings-tabs">
@@ -1130,8 +1176,41 @@ function getHTMLBody() {
             <span class="settings-tab-icon">${dialogIcon('sliders')}</span>
             <span class="settings-tab-text" data-i18n="settingsTabPreferences">偏好设置</span>
           </button>
+          <button type="button" class="settings-tab" data-tab="custom-code" onclick="switchSettingsTab('custom-code')">
+            <span class="settings-tab-icon">${dialogIcon('code')}</span>
+            <span class="settings-tab-text" data-i18n="settingsTabCustomCode">自定义代码</span>
+          </button>
+          <button type="button" class="settings-tab" onclick="showAppearanceEditor()">
+            <span class="settings-tab-icon">${dialogIcon('sliders')}</span>
+            <span class="settings-tab-text" data-i18n="appearanceTitle">外观与主题</span>
+          </button>
+          <button type="button" class="settings-tab" data-tab="about" onclick="switchSettingsTab('about')">
+            <span class="settings-tab-icon">${dialogIcon('info')}</span>
+            <span class="settings-tab-text" data-i18n="settingsTabAbout">关于</span>
+          </button>
         </div>
         <div class="settings-content">
+          <div class="settings-panel" data-panel="custom-code">
+            <div class="settings-section">
+              <h3 class="settings-section-title" id="settingsCustomCodeTitle" data-i18n="customCodeTitle">自定义代码（包括 style 和 script）</h3>
+              <p class="settings-desc" id="settingsCustomCodeDesc" data-i18n="customCodeDesc">可添加多条 HTML、style 和 script 代码并单独开关。修改会自动保存，并在停止输入后自动刷新生效。</p>
+              <div class="settings-code-toolbar">
+                <div class="settings-code-actions">
+                  <button type="button" class="btn btn-secondary" id="settingsCustomCodeRetry" onclick="retryCustomCodeSave()" data-i18n="customCodeRetry" hidden>重试</button>
+                </div>
+                <div id="settingsCustomCodeResult" class="settings-result" role="status" aria-live="polite"></div>
+              </div>
+              <p id="settingsCustomCodeEmpty" class="settings-code-empty settings-desc" data-i18n="customCodeEmpty" hidden>还没有自定义代码，点击“添加代码”开始。</p>
+              <div id="settingsCustomCodeList" class="settings-code-list" aria-labelledby="settingsCustomCodeTitle" aria-describedby="settingsCustomCodeDesc"></div>
+              <div class="settings-code-actions settings-code-add-actions">
+                <button type="button" class="btn btn-primary" id="settingsCustomCodeAdd" onclick="addCustomCode()" data-i18n="customCodeAdd" hidden disabled>添加代码</button>
+              </div>
+              <div class="settings-info-box">
+                <span data-i18n="customCodeRecovery">代码影响页面使用时，可通过临时禁用入口打开页面并修改。</span>
+                <a href="/?disableCustomCode=1" data-i18n="customCodeRecoveryLink">临时禁用自定义代码</a>
+              </div>
+            </div>
+          </div>
           <!-- 账户安全面板 -->
           <div class="settings-panel active" data-panel="security">
             <div class="settings-section">
@@ -1253,6 +1332,16 @@ function getHTMLBody() {
             </div>
             <div class="settings-divider"></div>
             <div class="settings-section">
+              <h3 class="settings-section-title" id="settingsDefaultViewModeTitle" data-i18n="defaultViewModeTitle">默认显示方式</h3>
+              <p class="settings-desc" id="settingsDefaultViewModeDesc" data-i18n="defaultViewModeDesc">选择刷新或重新打开时的显示方式。右上角可临时切换，设置仅保存在当前浏览器。</p>
+              <select id="settingsDefaultViewMode" class="settings-select" aria-labelledby="settingsDefaultViewModeTitle" aria-describedby="settingsDefaultViewModeDesc" onchange="applyDefaultViewModeFromSettings(this.value)">
+                <option value="remember" data-i18n="defaultViewModeRemember">记住上次选择</option>
+                <option value="grouped" data-i18n="viewModeGrouped">智能聚合</option>
+                <option value="flat" data-i18n="viewModeFlat">全部平铺</option>
+              </select>
+            </div>
+            <div class="settings-divider"></div>
+            <div class="settings-section">
               <h3 class="settings-section-title" id="settingsOTPAnimationTitle" data-i18n="otpAnimationTitle">验证码交接动效</h3>
               <select id="settingsOTPAnimationMode" class="settings-select" aria-labelledby="settingsOTPAnimationTitle" onchange="applyOTPAnimationFromSettings(this.value)">
                 <option value="none" data-i18n="animNone">关闭动效</option>
@@ -1299,18 +1388,38 @@ function getHTMLBody() {
               <button class="btn btn-primary btn-sm" id="settingsPwaInstallBtn" onclick="triggerPwaInstallFromSettings()" title="暂不可用（浏览器未触发安装提示）" disabled data-i18n-title="pwaUnavailable" data-i18n="pwaInstallBtn">安装到桌面</button>
             </div>
           </div>
+          <div class="settings-panel" data-panel="about">
+            <div class="settings-section">
+              <h3 class="settings-section-title">2FA Manager</h3>
+              <p class="settings-desc" id="settingsAboutVersion" data-i18n="aboutCurrentVersion" data-i18n-params='{"version":"v${APP_VERSION}"}'>当前版本：v${APP_VERSION}</p>
+              <p class="settings-desc" id="settingsAboutStatus" role="status" aria-live="polite" hidden></p>
+              <a class="btn btn-primary btn-sm" id="settingsAboutUpdate" href="${APP_LINKS.releases}" target="_blank" rel="noopener noreferrer" data-i18n="aboutViewUpdate" hidden>查看更新</a>
+            </div>
+            <div class="settings-divider"></div>
+            <div class="settings-section">
+              <div class="settings-about-links">
+                <a class="btn btn-secondary btn-sm" href="${APP_LINKS.documentation}" target="_blank" rel="noopener noreferrer" data-i18n="pageDocumentation">使用文档</a>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="openBrowserExtensionStore()" data-i18n="pageBrowserExtension">浏览器扩展</button>
+                <a class="btn btn-secondary btn-sm" href="${APP_LINKS.feedback}" target="_blank" rel="noopener noreferrer" data-i18n="pageFeedback">反馈问题</a>
+                <a class="btn btn-secondary btn-sm" href="${APP_LINKS.source}" target="_blank" rel="noopener noreferrer" data-i18n="aboutSourceCode">源代码</a>
+              </div>
+              <p class="settings-desc settings-about-credit">Made with ❤️ by <a href="${APP_LINKS.author}" target="_blank" rel="noopener noreferrer">wuzf</a> · <span id="settingsAboutLicense" data-i18n="aboutLicense" data-i18n-params='{"license":"MIT"}'>开源许可：MIT</span></p>
+            </div>
+          </div>
         </div>
       </div>
-      <div class="settings-modal-actions"><button type="button" class="btn btn-primary" data-i18n="completed" onclick="hideSettingsModal()">完成</button></div>
+      <div class="settings-modal-actions">
+        <button type="button" class="btn btn-primary" data-i18n="completed" data-dialog-dismiss onclick="hideSettingsModal()">完成</button>
+      </div>
     </div>
   </div>
 
   <!-- 二维码模态框 -->
-  <div id="qrModal" class="modal" role="dialog" aria-modal="true" style="display: none;" aria-labelledby="qrTitle">
+  <div id="qrModal" class="modal" data-dialog-kind="passive" role="dialog" aria-modal="true" style="display: none;" aria-labelledby="qrTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="qrTitle" data-i18n="cardMenuQRCode">二维码</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideQRModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideQRModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
 
       <div class="qr-subtitle-section">
@@ -1337,11 +1446,11 @@ function getHTMLBody() {
   </div>
 
   <!-- 导出格式选择模态框 -->
-  <div id="exportFormatModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="exportFormatModalTitle">
+  <div id="exportFormatModal" class="modal fab-modal" data-dialog-kind="passive" role="dialog" aria-modal="true" aria-labelledby="exportFormatModalTitle">
     <div class="modal-content export-modal-compact">
       <div class="modal-header">
         <h2 id="exportFormatModalTitle" data-i18n="exportFormatModalTitle">选择导出格式</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideExportFormatModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideExportFormatModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
 
       <div class="export-summary">
@@ -1506,11 +1615,11 @@ function getHTMLBody() {
   </div>
 
   <!-- 二级格式选择模态框 -->
-  <div id="subFormatModal" class="modal fab-modal-sm" role="dialog" aria-modal="true" aria-labelledby="subFormatTitle">
+  <div id="subFormatModal" class="modal fab-modal-sm" data-dialog-kind="passive" role="dialog" aria-modal="true" aria-labelledby="subFormatTitle">
     <div class="modal-content sub-format-modal">
       <div class="modal-header">
         <h2 id="subFormatTitle" data-i18n="exportFormatModalTitle">选择导出格式</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideSubFormatModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideSubFormatModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
       <div class="sub-format-list" id="subFormatList">
         <!-- 动态生成格式选项 -->
@@ -1519,14 +1628,14 @@ function getHTMLBody() {
   </div>
 
   <!-- FreeOTP 原版导出密码模态框 -->
-  <div id="freeotpExportModal" class="modal fab-modal-sm" role="dialog" aria-modal="true" aria-labelledby="freeotpExportModalTitle">
+  <div id="freeotpExportModal" class="modal fab-modal-sm" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="freeotpExportModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="freeotpExportModalTitle" data-i18n="pageFreeotpExportTitle">FreeOTP 加密导出</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideFreeOTPExportModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideFreeOTPExportModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
 
-      <div style="margin-bottom: 20px; padding: 15px; background: var(--bg-secondary); border-radius: 4px; font-size: var(--dialog-body-size);">
+      <div class="dialog-export-help">
         <p style="margin: 0 0 10px 0; color: var(--text-primary);">
           <strong data-i18n-html="pageFreeotpCount" data-i18n-count-id="freeotpExportCount">导出 <span id="freeotpExportCount">0</span> 个密钥到 FreeOTP</strong>
         </p>
@@ -1542,21 +1651,21 @@ function getHTMLBody() {
       </div>
 
       <div class="form-actions">
-        <button type="button" class="btn btn-secondary" onclick="hideFreeOTPExportModal()" data-i18n="cancel">取消</button>
+        <button type="button" class="btn btn-secondary" data-dialog-dismiss onclick="hideFreeOTPExportModal()" data-i18n="cancel">取消</button>
         <button type="button" class="btn btn-primary" onclick="executeFreeOTPExport()" data-i18n="pageEncryptedExport">加密导出</button>
       </div>
     </div>
   </div>
 
   <!-- TOTP Authenticator 导出密码模态框 -->
-  <div id="totpAuthExportModal" class="modal fab-modal-sm" role="dialog" aria-modal="true" aria-labelledby="totpAuthExportModalTitle">
+  <div id="totpAuthExportModal" class="modal fab-modal-sm" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="totpAuthExportModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="totpAuthExportModalTitle" data-i18n="pageTotpAuthExportTitle">TOTP Authenticator 加密导出</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideTOTPAuthExportModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideTOTPAuthExportModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
 
-      <div style="margin-bottom: 20px; padding: 15px; background: var(--bg-secondary); border-radius: 4px; font-size: var(--dialog-body-size);">
+      <div class="dialog-export-help">
         <p style="margin: 0 0 10px 0; color: var(--text-primary);">
           <strong data-i18n-html="pageTotpAuthCount" data-i18n-count-id="totpAuthExportCount">导出 <span id="totpAuthExportCount">0</span> 个密钥到 TOTP Authenticator</strong>
         </p>
@@ -1572,18 +1681,18 @@ function getHTMLBody() {
       </div>
 
       <div class="form-actions">
-        <button type="button" class="btn btn-secondary" onclick="hideTOTPAuthExportModal()" data-i18n="cancel">取消</button>
+        <button type="button" class="btn btn-secondary" data-dialog-dismiss onclick="hideTOTPAuthExportModal()" data-i18n="cancel">取消</button>
         <button type="button" class="btn btn-primary" onclick="executeTOTPAuthExport()" data-i18n="pageEncryptedExport">加密导出</button>
       </div>
     </div>
   </div>
 
   <!-- 备份导出格式选择模态框 -->
-  <div id="backupExportFormatModal" class="modal fab-modal" role="dialog" aria-modal="true" aria-labelledby="backupExportFormatModalTitle">
+  <div id="backupExportFormatModal" class="modal fab-modal" data-dialog-kind="passive" role="dialog" aria-modal="true" aria-labelledby="backupExportFormatModalTitle">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="backupExportFormatModalTitle" data-i18n="pageBackupFormatTitle">选择备份导出格式</h2>
-        <button class="close-btn" type="button" aria-label="关闭弹窗" onclick="hideBackupExportFormatModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
+        <button class="close-btn" type="button" aria-label="关闭弹窗" data-dialog-dismiss onclick="hideBackupExportFormatModal()" data-i18n-aria-label="pageCloseDialog">${dialogIcon('close')}</button>
       </div>
 
       <div class="export-instructions">
@@ -1616,13 +1725,13 @@ function getHTMLBody() {
       </div>
 
       <div class="form-actions">
-        <button type="button" class="btn btn-secondary" onclick="hideBackupExportFormatModal()" data-i18n="cancel">取消</button>
+        <button type="button" class="btn btn-secondary" data-dialog-dismiss onclick="hideBackupExportFormatModal()" data-i18n="cancel">取消</button>
       </div>
     </div>
   </div>
 
   <!-- 登录模态框 -->
-  <div id="loginModal" class="modal login-modal" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
+  <div id="loginModal" class="modal login-modal" data-dialog-kind="form" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
     <div class="modal-content login-modal-content">
       <h2 class="login-modal-title" id="loginModalTitle" data-i18n="loginModalTitle">身份验证</h2>
       <p class="login-modal-description">
@@ -1677,7 +1786,7 @@ function getHTMLBody() {
       </div>
       <div id="loginError" class="login-modal-error" role="alert" aria-live="polite"></div>
       <div class="button-group login-modal-actions">
-        <button type="button" onclick="window.location.href='/otp'" class="btn btn-secondary login-modal-cancel-btn" data-i18n="cancel">
+        <button type="button" data-dialog-dismiss onclick="window.location.href='/otp'" class="btn btn-secondary login-modal-cancel-btn" data-i18n="cancel">
           取消
         </button>
         <button type="submit" class="btn btn-primary login-modal-submit-btn" data-i18n="loginSubmitBtn">
@@ -1689,11 +1798,11 @@ function getHTMLBody() {
   </div>
 
   <!-- 浏览器扩展安装指南 -->
-  <div id="browserExtensionModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="browserExtensionTitle" aria-describedby="browserExtensionDescription">
+  <div id="browserExtensionModal" class="modal" data-dialog-kind="passive" role="dialog" aria-modal="true" aria-labelledby="browserExtensionTitle" aria-describedby="browserExtensionDescription">
     <div class="modal-content">
       <div class="modal-header">
         <h2 id="browserExtensionTitle" data-i18n="pageExtensionTitle">2FA 验证助手</h2>
-        <button id="browserExtensionClose" class="close-btn" type="button" aria-label="关闭扩展介绍" onclick="hideBrowserExtensionModal()" data-i18n-aria-label="pageExtensionClose">${dialogIcon('close')}</button>
+        <button id="browserExtensionClose" class="close-btn" type="button" aria-label="关闭扩展介绍" data-dialog-dismiss onclick="hideBrowserExtensionModal()" data-i18n-aria-label="pageExtensionClose">${dialogIcon('close')}</button>
       </div>
       <p id="browserExtensionDescription" class="extension-description" data-i18n="pageExtensionDesc">在网站验证页面直接查看和填充验证码，减少来回切换。</p>
       <p id="extensionBrowserHint" class="extension-caption" data-i18n="pageExtensionBrowserHint">支持桌面 Chrome、Edge 和 Firefox（153+），请使用对应浏览器打开商店。</p>
@@ -1724,7 +1833,7 @@ function getHTMLBody() {
   </div>
 
   <!-- 页面底部链接 -->
-  <footer class="page-footer">
+  <footer class="page-footer" id="officialThemeFooter">
     <div class="footer-content">
       <div class="footer-links">
         <a href="https://github.com/wuzf/2fa/blob/main/README.md" target="_blank" rel="noopener noreferrer" class="footer-link" data-i18n="pageDocumentation">
@@ -1755,7 +1864,7 @@ function getHTMLBody() {
 
   <!-- 固定悬浮按钮组 -->
   <!-- 操作菜单按钮 -->
-  <div class="action-menu-float">
+  <div class="action-menu-float" id="officialThemeActions">
     <button class="main-action-button" id="mainActionBtn" aria-label="打开操作菜单" aria-expanded="false" aria-controls="actionSubmenu" onclick="toggleActionMenu()" title="操作菜单" data-i18n-title="pageActions" data-i18n-aria-label="pageOpenActions">
       ${dialogIcon('plus')}
     </button>
@@ -1800,7 +1909,9 @@ function getHTMLBody() {
  * @param {boolean} lazyLoad - 是否启用懒加载模式
  */
 function getHTMLScripts(lazyLoad = true) {
-	const scriptContent = getInlineScripts(lazyLoad);
+	// Embedded preview-document builders contain HTML end tags inside JS strings.
+	// Escape at the final HTML boundary so the parser cannot terminate this script.
+	const scriptContent = getInlineScripts(lazyLoad).replace(/<\/script/gi, '<\\/script');
 	// jsQR / qrcode-generator 改为按需加载（见 utils.js 中的 ensureJsQR / ensureQRCodeGen），
 	// 避免 ~150KB CDN 库阻塞首屏渲染。Service Worker 会在首次请求时按需缓存这两个 URL。
 	return '<script>\n' + scriptContent + '\n</script>';

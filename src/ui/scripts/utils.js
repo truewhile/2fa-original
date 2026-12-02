@@ -14,16 +14,22 @@ export function getUtilsCode() {
     // ========== 工具函数模块 ==========
 
     // ==================== 第三方脚本按需加载 ====================
-    // jsQR (~130KB) 和 qrcode-generator (~20KB) 改为按需加载，
+    // jsQR (~250KB) 和 qrcode-generator (~20KB) 改为按需加载，
     // 仅在用户点开扫码/生成二维码相关功能时才下载，避免阻塞首屏。
+    // 固定版本原始字节由主机提供，并保留原 SRI；完整离线快照会预取这两个依赖。
+    const JSQR_URL = '/vendor/jsqr-1.4.0.js';
+    const JSQR_INTEGRITY = 'sha384-b5Ya4Bq3qCyz39m2ISh+4DxjAIljdeFwK/BsXLuj9gugaNwAcj/ia15fxNZL9Nlx';
+    const QRCODE_GENERATOR_URL = '/vendor/qrcode-generator-1.4.4.js';
+    const QRCODE_GENERATOR_INTEGRITY = 'sha384-mZT2gIty7ZDdOGkxfP6joZcYdMW1Jvj9dRlfpTmaJAKKXTqzygtB22k7FLe+KZC1';
     const __scriptLoadCache = new Map();
-    function loadScriptOnce(url) {
+    function loadScriptOnce(url, integrity) {
       if (__scriptLoadCache.has(url)) return __scriptLoadCache.get(url);
       const promise = new Promise((resolve, reject) => {
         const s = document.createElement('script');
         s.src = url;
         s.async = true;
         s.crossOrigin = 'anonymous';
+        if (integrity) s.integrity = integrity;
         s.onload = () => resolve();
         s.onerror = () => {
           __scriptLoadCache.delete(url); // 失败后允许下次重试
@@ -36,17 +42,18 @@ export function getUtilsCode() {
     }
     async function ensureJsQR() {
       if (typeof jsQR !== 'undefined') return;
-      await loadScriptOnce('https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js');
+      await loadScriptOnce(JSQR_URL, JSQR_INTEGRITY);
     }
     async function ensureQRCodeGen() {
       if (typeof qrcode !== 'undefined') return;
-      await loadScriptOnce('https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js');
+      await loadScriptOnce(QRCODE_GENERATOR_URL, QRCODE_GENERATOR_INTEGRITY);
     }
     // 暴露到 window 供懒加载模块（lazy modules）共享
     window.ensureJsQR = ensureJsQR;
     window.ensureQRCodeGen = ensureQRCodeGen;
 
     // ==================== 模态框通用函数 ====================
+    const modalAnimationTimers = new WeakMap();
 
     /**
      * 通用显示模态框函数
@@ -59,12 +66,17 @@ export function getUtilsCode() {
         console.error('模态框不存在:', modalId);
         return;
       }
+      const returnFocus = document.activeElement;
+      const wasOpen = modal.style.display === 'flex' && !modal.inert;
+      clearTimeout(modalAnimationTimers.get(modal));
+      modal.inert = false;
       modal.style.display = 'flex';
-      setTimeout(() => modal.classList.add('show'), 10);
-      disableBodyScroll();
+      modalAnimationTimers.set(modal, setTimeout(() => modal.classList.add('show'), 10));
+      if (!wasOpen) disableBodyScroll();
       if (typeof onShow === 'function') {
         onShow();
       }
+      if (typeof trackModalOpen === 'function') trackModalOpen(modal, returnFocus);
     }
 
     /**
@@ -79,16 +91,19 @@ export function getUtilsCode() {
         return;
       }
       // 幂等守卫：未显示的 modal 不做任何事，避免 body 锁计数被错误减少
-      if (!modal.classList.contains('show')) {
+      if (modal.inert || (!modal.classList.contains('show') && modal.style.display !== 'flex')) {
         return;
       }
+      clearTimeout(modalAnimationTimers.get(modal));
+      if (typeof trackModalClosed === 'function') trackModalClosed(modal);
+      modal.inert = true;
       modal.classList.remove('show');
-      setTimeout(() => {
+      modalAnimationTimers.set(modal, setTimeout(() => {
         modal.style.display = 'none';
         if (typeof onHide === 'function') {
           onHide();
         }
-      }, 300);
+      }, 300));
       enableBodyScroll();
     }
 
@@ -187,6 +202,8 @@ export function getUtilsCode() {
           if (settled) return;
           settled = true;
           confirmDialogTextState = null;
+          clearTimeout(modalAnimationTimers.get(modal));
+          if (typeof trackModalClosed === 'function') trackModalClosed(modal);
           modal.classList.remove('show');
           document.removeEventListener('keydown', onKey);
           cancelBtn.removeEventListener('click', onCancel);
@@ -245,10 +262,12 @@ export function getUtilsCode() {
 
         disableBodyScroll();
         modal.style.display = 'flex';
-        setTimeout(() => {
+        modal.inert = false;
+        if (typeof trackModalOpen === 'function') trackModalOpen(modal, previouslyFocused);
+        modalAnimationTimers.set(modal, setTimeout(() => {
           modal.classList.add('show');
           try { focusTarget.focus(); } catch (_) { /* noop */ }
-        }, 10);
+        }, 10));
       });
     }
 

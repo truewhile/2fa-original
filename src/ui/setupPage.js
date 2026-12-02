@@ -9,12 +9,17 @@ import { dialogIcon } from './dialogIcons.js';
 import { LOCALES } from './locales/index.js';
 import { getRequestLanguage, normalizeLanguage } from '../utils/i18n.js';
 import { serverMessages, getServerTranslations } from '../utils/server-messages.js';
+import { getPageSecurityHeaders } from '../utils/security.js';
+import { getPublicAppearanceHead, isAppearanceSafeMode } from './publicAppearance.js';
 
 /**
  * 创建首次设置页面
  * @returns {Response} HTML响应
  */
-export async function createSetupPage(request) {
+export async function createSetupPage(request, appearance = null) {
+	if (isAppearanceSafeMode(request)) {
+		appearance = null;
+	}
 	const initialLanguage = getRequestLanguage(request, 'en');
 	const setupMessages = serverMessages.filter(([source]) =>
 		/密码|设置|^KV 存储未绑定|^请求|^您的请求次数过多|^服务器内部错误/.test(source),
@@ -49,7 +54,7 @@ export async function createSetupPage(request) {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <title>${LOCALES[initialLanguage].setupPageTitle}</title>
+  <title>${LOCALES[initialLanguage].setupPageTitle.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</title>
 
   <script>
     (function() {
@@ -71,7 +76,9 @@ export async function createSetupPage(request) {
 
   <style>
     ${getSetupStyles()}
+    .setup-brand {display:inline-flex;gap:8px;align-items:center;margin-bottom:16px;color:inherit;text-decoration:none;font-weight:600;}
   </style>
+  ${getPublicAppearanceHead(appearance, { surface: 'setup', safeMode: isAppearanceSafeMode(request) })}
 </head>
 <body>
   <main class="setup-container">
@@ -474,6 +481,7 @@ export async function createSetupPage(request) {
 
 	return new Response(html, {
 		headers: {
+			...getPageSecurityHeaders(),
 			'Content-Type': 'text/html; charset=utf-8',
 			'Content-Language': initialLanguage,
 			'Cache-Control': 'no-cache, no-store, must-revalidate',
